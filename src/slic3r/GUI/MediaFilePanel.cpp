@@ -466,6 +466,16 @@ void MediaFilePanel::fetchUrl(boost::weak_ptr<PrinterFileSystem> wfs)
     m_waiting_support = false;
     NetworkAgent *agent = wxGetApp().getAgent();
     std::string  agent_version = agent ? agent->get_version() : "";
+    // LAN-mode direct FTPS to the SD card. Works without the proprietary tunnel,
+    // so the Storage tab functions on a P1S in LAN-only mode. Disable with
+    // app_config key "lan_storage_ftp" = "0". See PrinterFileSystemFtp.cpp.
+    if ((m_lan_mode || !m_remote_proto) && !m_lan_ip.empty() && !m_lan_passwd.empty()
+        && wxGetApp().app_config->get("lan_storage_ftp") != "0") {
+        std::string url = "ftps://" + m_lan_user + ":" + m_lan_passwd + "@" + m_lan_ip + ":990/";
+        BOOST_LOG_TRIVIAL(info) << "MediaFilePanel::fetchUrl: using direct FTPS for LAN storage";
+        fs->SetUrl(url);
+        return;
+    }
     if ((m_lan_mode || !m_remote_proto) && m_local_proto && !m_lan_ip.empty()) {
         std::string url = "bambu:///local/" + m_lan_ip + ".?port=6000&user=" + m_lan_user + "&passwd=" + m_lan_passwd;
         url += "&device=" + m_machine;

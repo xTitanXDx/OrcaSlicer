@@ -130,7 +130,7 @@ void PrinterFileSystem::SetFileType(FileType type, std::string const &storage)
     SendChangedEvent(EVT_FILE_CHANGED);
     if (type == F_INVALID_TYPE)
         return;
-    if (m_session.tunnel == nullptr)
+    if (m_session.tunnel == nullptr && !m_ftp_connected)
         return;
     m_status = Status::ListSyncing;
     SendChangedEvent(EVT_STATUS_CHANGED, m_status);
@@ -157,6 +157,7 @@ size_t PrinterFileSystem::EnterSubGroup(size_t index)
 
 void PrinterFileSystem::ListAllFiles()
 {
+    if (m_ftp) { FtpListAllFiles(); return; }
     json req;
     char const * types[] {"timelapse","video", "model" };
     req["type"] = types[m_file_type];
@@ -756,6 +757,7 @@ void PrinterFileSystem::UpdateGroupSelect()
 
 void PrinterFileSystem::DeleteFilesContinue()
 {
+    if (m_ftp) { FtpDeleteFilesContinue(); return; }
     std::vector<size_t> indexes;
     std::vector<std::string> names;
     std::vector<std::string> paths;
@@ -797,6 +799,7 @@ void PrinterFileSystem::DeleteFilesContinue()
 
 void PrinterFileSystem::DownloadNextFile()
 {
+    if (m_ftp) { FtpDownloadNextFile(); return; }
     size_t index = size_t(-1);
     for (size_t i = 0; i < m_file_list.size(); ++i) {
         if (m_file_list[i].IsDownload() && m_file_list[i].DownloadProgress() == -1) {
@@ -989,6 +992,7 @@ bool PrinterFileSystem::ParseThumbnail(File &file, std::istream &is)
 
 void PrinterFileSystem::UpdateFocusThumbnail2(std::shared_ptr<std::vector<File>> files, int type)
 {
+    if (m_ftp) { FtpUpdateFocusThumbnail2(files, type); return; }
     json req;
     json arr;
     if (type == OldThumbnail) {
@@ -1254,6 +1258,17 @@ void PrinterFileSystem::RequestUploadFile()
     if (!m_upload_file) {
         return;
     }
+    if (m_ftp) {
+        // LAN-mode FTPS upload: hand the whole transfer to the recv thread.
+        boost::unique_lock l(m_mutex);
+        auto upload_file = m_upload_file;
+        m_ftp_tasks.push_back([this, upload_file] {
+            std::string msg;
+            FtpUploadFileTask(upload_file, msg);
+        });
+        m_cond.notify_all();
+        return;
+    }
 
     json req;
     req["type"]    = "model";
@@ -1517,6 +1532,17 @@ void PrinterFileSystem::RecvMessageThread()
     boost::unique_lock l(m_mutex);
     Reconnect(l, 0);
     while (true) {
+        // LAN-mode FTPS transport: never touch the tunnel API.
+        if (m_ftp) {
+            if (m_session.owner == nullptr) { Reconnect(l, 0); break; }
+            if (m_stopped || !m_ftp_connected) {
+                Reconnect(l, 0); // close ftp, then wait for restart / new url
+                if (m_session.owner == nullptr) break;
+                continue;
+            }
+            FtpServiceLoop(l); // runs queued jobs until state changes
+            continue;
+        }
         if (m_stopped && (m_session.owner == nullptr || (m_messages.empty() && m_callbacks.empty()))) {
             Reconnect(l, 0); // Close and wait start again
             if (m_session.owner == nullptr) {
@@ -1680,6 +1706,12 @@ void PrinterFileSystem::Reconnect(boost::unique_lock<boost::mutex> &l, int resul
         Bambu_Destroy(tunnel);
         l.lock();
     }
+    if (m_ftp_connected) {
+        wxLogMessage("PrinterFileSystem::Reconnect close FTPS %d", result);
+        m_ftp_connected = false;
+        m_ftp_busy      = false;
+        m_ftp_tasks.clear();
+    }
     if (m_session.owner == nullptr)
         return;
     json r;
@@ -1717,6 +1749,24 @@ void PrinterFileSystem::Reconnect(boost::unique_lock<boost::mutex> &l, int resul
             m_last_error = atoi(url.c_str());
             if (m_last_error == 0)
                 m_stopped = true;
+        } else if (ParseFtpUrl(url)) {
+            // LAN-mode direct FTPS transport (P1S etc.).
+            l.unlock();
+            m_status = Status::Connecting;
+            wxLogMessage("PrinterFileSystem::Reconnect Connecting (FTPS)");
+            SendChangedEvent(EVT_STATUS_CHANGED, m_status);
+            bool ok = FtpConnect();
+            l.lock();
+            if (ok) {
+                m_ftp_connected = true;
+                wxLogMessage("PrinterFileSystem::Reconnect Connected (FTPS)");
+                break;
+            }
+            m_last_error = ERROR_PIPE;
+            wxLogMessage("PrinterFileSystem::Reconnect Failed (FTPS)");
+            m_status = Status::Failed;
+            SendChangedEvent(EVT_STATUS_CHANGED, m_status, "", m_last_error);
+            m_cond.timed_wait(l, boost::posix_time::seconds(10));
         } else {
             wxLogInfo("PrinterFileSystem::Reconnect Initialized: %s", wxString::FromUTF8(url));
             l.unlock();

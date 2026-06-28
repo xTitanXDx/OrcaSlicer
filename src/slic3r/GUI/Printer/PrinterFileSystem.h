@@ -15,6 +15,10 @@ using nlohmann::json;
 
 #include <functional>
 #include <deque>
+#include <memory>
+
+// LAN-mode direct FTPS transport (see BambuFtp.hpp / PrinterFileSystemFtp.cpp).
+namespace Slic3r { namespace GUI { class BambuFtp; } }
 
 wxDECLARE_EVENT(EVT_STATUS_CHANGED, wxCommandEvent);
 wxDECLARE_EVENT(EVT_MODE_CHANGED, wxCommandEvent);
@@ -360,6 +364,18 @@ private:
 
     int UploadFileTask(std::shared_ptr<UploadFile> upload_file, boost::uint64_t seq, std::string &msg);
 
+    // ---- LAN-mode direct FTPS transport ----------------------------------
+    bool ParseFtpUrl(std::string const &url);   // true if url is an ftps:// url
+    bool FtpConnect();                           // probe + mark connected
+    void FtpServiceLoop(boost::unique_lock<boost::mutex> &l);
+    void FtpListAllFiles();
+    void FtpDownloadNextFile();
+    void FtpFinishDownload(std::shared_ptr<Download> download, std::pair<FileType, std::string> type, int rc);
+    void FtpDeleteFilesContinue();
+    void FtpUpdateFocusThumbnail2(std::shared_ptr<std::vector<File>> files, int type);
+    int  FtpUploadFileTask(std::shared_ptr<UploadFile> upload_file, std::string &msg);
+    std::string FtpRemotePath(File const &file) const;
+
 protected:
     FileType m_file_type = F_INVALID_TYPE;
     std::string m_file_storage;
@@ -386,6 +402,13 @@ private:
         PrinterFileSystem * owner;
     };
     Session m_session;
+
+    // LAN-mode FTPS transport state (see PrinterFileSystemFtp.cpp).
+    bool                                  m_ftp = false;
+    std::shared_ptr<Slic3r::GUI::BambuFtp> m_ftp_client;
+    bool                                  m_ftp_connected = false;
+    std::deque<std::function<void()>>     m_ftp_tasks;
+    bool                                  m_ftp_busy = false;
     boost::uint32_t m_sequence = 0;
     boost::uint32_t m_download_seq = 0;
     boost::uint32_t m_fetch_model_seq = 0;
